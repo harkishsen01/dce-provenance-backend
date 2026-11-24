@@ -1,17 +1,14 @@
-﻿import os
+import os
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from dce_runtime import (
-    ContextEnvelope,
-    DeterministicContextRuntime,
-    PolicyViolationError,
-    protac_cooperativity_score,
-    scrna_quality_filter,
-)
 
-app = FastAPI(title="DCE Cryptographic Provenance API")
+from dce_benchmark import build_runtime, run_reference_benchmark
+from dce_runtime import LineageError, PolicyViolationError
+
+app = FastAPI(title="DCE Cryptographic Provenance API", version="0.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -27,40 +24,22 @@ class PipelineRequest(BaseModel):
     simulate_tamper: bool = False
 
 
+@app.get("/api/health")
+def health():
+    return {"status": "ok"}
+
+
 @app.post("/api/execute")
 def execute_pipeline(req: PipelineRequest):
-    runtime = DeterministicContextRuntime(max_context_tokens=2048, db_path=":memory:")
-    runtime.register_policy(
-        lambda tool, args: args.get("min_genes", 200) >= 200 if tool == "scrna_qc" else True
-    )
-
-    envelope = ContextEnvelope(
-        prompt_template="Execute reproducible scRNA-seq QC and downstream PROTAC scoring",
-        model_id="deterministic-worker-v1",
-        temperature=0.0,
-        seed=42,
-        context_slices=list(("dataset=pbmc_10k_v3", "ref_genome=GRCh38", "assay=spatial_visium")),
-        tool_schemas={"scrna_qc": {"min_genes": "int"}, "protac_score": {"linker_len": "int"}},
-    )
-
+    runtime = build_runtime(db_path=":memory:")
     try:
-        qc_out = runtime.execute_step(
-            step_id="step_1_scrna_qc",
-            parent_ids=list(),
-            envelope=envelope,
-            tool_name="scrna_qc",
-            tool_fn=scrna_quality_filter,
-            tool_args={"cell_counts": list((450, 120, 890, 1200, 650)), "min_genes": req.min_genes},
+        out = run_reference_benchmark(
+            runtime,
+            min_genes=req.min_genes,
+            linker_len=req.linker_len,
+            binding_affinity=req.binding_affinity,
         )
-
-        protac_out = runtime.execute_step(
-            step_id="step_2_protac_score",
-            parent_ids=list(("step_1_scrna_qc",)),
-            envelope=envelope,
-            tool_name="protac_score",
-            tool_fn=protac_cooperativity_score,
-            tool_args={"linker_len": req.linker_len, "binding_affinity": req.binding_affinity},
-        )
+        qc_out, protac_out = out["qc_output"], out["protac_output"]
 
         audited_output = dict(protac_out)
         if req.simulate_tamper:
@@ -70,18 +49,22 @@ def execute_pipeline(req: PipelineRequest):
 
         replay_ok = runtime.verify_replay("step_2_protac_score", audited_output)
         merkle_root = runtime.compute_merkle_root()
+        ledger_ok = runtime.audit_ledger(merkle_root)
 
         nodes = [
             {
                 "step_id": n.step_id,
-                "parent_ids": n.parent_ids,
+                "parent_ids": list(n.parent_ids),
+                "tool_name": n.tool_name,
                 "envelope_hash": n.envelope_hash,
                 "input_hash": n.input_hash,
                 "output_hash": n.output_hash,
+                "leaf_hash": n.leaf_hash().hex(),
+                "inclusion_proof": runtime.inclusion_proof(n.step_id),
                 "latency_ms": n.latency_ms,
                 "policy_passed": n.policy_passed,
             }
-            for n in runtime.dag.values()
+            for n in (runtime.dag[k] for k in sorted(runtime.dag))
         ]
 
         return {
@@ -89,18 +72,21 @@ def execute_pipeline(req: PipelineRequest):
             "qc_output": qc_out,
             "protac_output": audited_output,
             "replay_verified": replay_ok,
+            "ledger_audit_passed": ledger_ok,
             "merkle_root": merkle_root,
             "dag_nodes": nodes,
         }
 
-    except PolicyViolationError as exc:
+    except (PolicyViolationError, LineageError) as exc:
         return {
             "status": "POLICY_BLOCKED",
             "error": str(exc),
             "replay_verified": False,
             "merkle_root": None,
-            "dag_nodes": list(),
+            "dag_nodes": [],
         }
+    finally:
+        runtime.close()
 
 
 if os.path.isdir("frontend/dist"):

@@ -2,12 +2,20 @@
 
 Run with:  python -m unittest -v test_dce_runtime
 """
+import sqlite3
 import unittest
 
+from dce_attest import HmacSha256Signer, attest, verify_attestation
 from dce_runtime import (
-    ContextEnvelope, DeterministicContextRuntime, LineageError,
-    PolicyViolationError, merkle_root, verify_merkle_proof,
+    CHAIN_GENESIS, ContextEnvelope, DeterministicContextRuntime, LineageError,
+    PolicyViolationError, chain_link, merkle_root, verify_merkle_proof,
 )
+
+try:
+    import cryptography  # noqa: F401
+    HAVE_CRYPTOGRAPHY = True
+except ImportError:
+    HAVE_CRYPTOGRAPHY = False
 
 
 def make_env(slices=("ctx",), seed=42):
@@ -16,6 +24,33 @@ def make_env(slices=("ctx",), seed=42):
 
 def double(x):
     return {"y": x * 2}
+
+
+def bypass_append_only(rt):
+    """Simulate an attacker with raw file access: drop the append-only triggers."""
+    with rt.conn:
+        rt.conn.execute("DROP TRIGGER provenance_dag_no_update")
+        rt.conn.execute("DROP TRIGGER provenance_dag_no_delete")
+
+
+def forge_full_rewrite(rt, step_id, new_output_hash):
+    """Attacker rewrites one output and recomputes every chain link so the
+    ledger is internally consistent again. Returns the forged Merkle root."""
+    bypass_append_only(rt)
+    with rt.conn:
+        rt.conn.execute("UPDATE provenance_dag SET output_hash = ? WHERE step_id = ?",
+                        (new_output_hash, step_id))
+        prev = CHAIN_GENESIS
+        rows = rt.conn.execute(
+            "SELECT seq, step_id, parent_ids, envelope_hash, tool_name, input_hash,"
+            " output_hash, policy_passed, latency_ms FROM provenance_dag ORDER BY seq").fetchall()
+        for r in rows:
+            node = DeterministicContextRuntime._row_node(r[1:] + (None, None))
+            link = chain_link(prev, node.leaf_hash())
+            rt.conn.execute("UPDATE provenance_dag SET prev_chain_hash = ?, chain_hash = ? WHERE seq = ?",
+                            (prev, link, r[0]))
+            prev = link
+    return rt.ledger_merkle_root()
 
 
 class TestLayer1(unittest.TestCase):
@@ -97,16 +132,19 @@ class TestLayer5(unittest.TestCase):
 
     def test_ledger_audit_detects_row_mutation(self):
         self.assertTrue(self.rt.audit_ledger(self.root))
+        bypass_append_only(self.rt)
         with self.rt.conn:
             self.rt.conn.execute("UPDATE provenance_dag SET output_hash = ? WHERE step_id = 's2'", ("0" * 64,))
         self.assertFalse(self.rt.audit_ledger(self.root))
 
     def test_ledger_audit_detects_lineage_edge_mutation(self):
+        bypass_append_only(self.rt)
         with self.rt.conn:
             self.rt.conn.execute("UPDATE provenance_dag SET parent_ids = '[]' WHERE step_id = 's3'")
         self.assertFalse(self.rt.audit_ledger(self.root))
 
     def test_latency_is_not_part_of_root(self):
+        bypass_append_only(self.rt)
         with self.rt.conn:
             self.rt.conn.execute("UPDATE provenance_dag SET latency_ms = 999.0")
         self.assertTrue(self.rt.audit_ledger(self.root))
@@ -114,6 +152,84 @@ class TestLayer5(unittest.TestCase):
     def test_odd_leaf_is_promoted_not_duplicated(self):
         a, b, c = (bytes([i]) * 32 for i in (1, 2, 3))
         self.assertNotEqual(merkle_root([a, b, c]), merkle_root([a, b, c, c]))
+
+
+class TestAppendOnlyChain(unittest.TestCase):
+    def setUp(self):
+        self.rt = DeterministicContextRuntime()
+        for i, x in enumerate((1, 2, 3)):
+            self.rt.execute_step(f"s{i+1}", [f"s{i}"] if i else [], make_env(), "t", double, {"x": x})
+
+    def test_update_is_refused(self):
+        with self.assertRaises(sqlite3.DatabaseError):
+            with self.rt.conn:
+                self.rt.conn.execute("UPDATE provenance_dag SET output_hash = 'x' WHERE step_id = 's2'")
+
+    def test_delete_is_refused(self):
+        with self.assertRaises(sqlite3.DatabaseError):
+            with self.rt.conn:
+                self.rt.conn.execute("DELETE FROM provenance_dag WHERE step_id = 's3'")
+
+    def test_chain_verifies_and_matches_memory(self):
+        self.assertEqual(self.rt.verify_chain(), self.rt.chain_head())
+
+    def test_chain_detects_mutation_after_trigger_bypass(self):
+        bypass_append_only(self.rt)
+        with self.rt.conn:
+            self.rt.conn.execute("UPDATE provenance_dag SET output_hash = ? WHERE step_id = 's1'", ("0" * 64,))
+        self.assertIsNone(self.rt.verify_chain())
+
+    def test_chain_detects_deleted_row(self):
+        bypass_append_only(self.rt)
+        with self.rt.conn:
+            self.rt.conn.execute("DELETE FROM provenance_dag WHERE step_id = 's2'")
+        self.assertIsNone(self.rt.verify_chain())
+
+
+class TestSignedAttestation(unittest.TestCase):
+    KEY = bytes(range(32))
+
+    def setUp(self):
+        self.rt = DeterministicContextRuntime()
+        self.rt.execute_step("s1", [], make_env(), "t", double, {"x": 1})
+        self.rt.execute_step("s2", ["s1"], make_env(), "t", double, {"x": 2})
+        self.signer = HmacSha256Signer(self.KEY, key_id="lab-key-1")
+        self.att = attest(self.rt, self.signer, issued_at="2026-11-26T07:00:00+00:00")
+
+    def test_valid_attestation_verifies(self):
+        self.assertEqual(self.att.merkle_root, self.rt.compute_merkle_root())
+        self.assertTrue(verify_attestation(self.rt, self.att, self.signer))
+
+    def test_forged_rewrite_passes_audit_but_fails_attestation(self):
+        forged_root = forge_full_rewrite(self.rt, "s2", "0" * 64)
+        self.assertIsNotNone(self.rt.verify_chain())            # forgery is internally consistent
+        self.assertTrue(self.rt.audit_ledger(forged_root))      # and matches its own root
+        self.assertFalse(verify_attestation(self.rt, self.att, self.signer))
+
+    def test_wrong_key_cannot_verify(self):
+        other = HmacSha256Signer(bytes(32), key_id="lab-key-1")
+        self.assertFalse(verify_attestation(self.rt, self.att, other))
+
+    def test_edited_attestation_fails(self):
+        from dataclasses import replace
+        self.assertFalse(verify_attestation(self.rt, replace(self.att, n_steps=3), self.signer))
+
+    def test_refuses_to_attest_broken_chain(self):
+        bypass_append_only(self.rt)
+        with self.rt.conn:
+            self.rt.conn.execute("UPDATE provenance_dag SET input_hash = ? WHERE step_id = 's1'", ("0" * 64,))
+        with self.assertRaises(ValueError):
+            attest(self.rt, self.signer)
+
+    @unittest.skipUnless(HAVE_CRYPTOGRAPHY, "optional 'cryptography' package not installed")
+    def test_ed25519_public_verification(self):
+        from dce_attest import Ed25519Signer, Ed25519Verifier
+        signer = Ed25519Signer.generate("lab-ed25519-1")
+        att = attest(self.rt, signer)
+        verifier = Ed25519Verifier(signer.public_key_bytes(), "lab-ed25519-1")
+        self.assertTrue(verify_attestation(self.rt, att, verifier))
+        forge_full_rewrite(self.rt, "s1", "f" * 64)
+        self.assertFalse(verify_attestation(self.rt, att, verifier))
 
 
 class TestReferenceBenchmark(unittest.TestCase):

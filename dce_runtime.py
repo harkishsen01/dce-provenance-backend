@@ -4,10 +4,12 @@ Zero-dependency (Python 3.10+ standard library only).
 
 Layer 1  Bounded context pruning + canonical envelope hashing
 Layer 2  Idempotent tool harness
-Layer 3  Cryptographic execution lineage (append-only SQLite ledger)
+Layer 3  Cryptographic execution lineage (append-only, hash-chained SQLite ledger)
 Layer 4  Policy-as-Code guardrails, evaluated before any side effect
 Layer 5  Merkle tree over all provenance vertices, inclusion proofs,
          deterministic replay checks and ledger audit
+
+Signed root attestations live in dce_attest.py.
 """
 from __future__ import annotations
 
@@ -21,6 +23,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 LEAF_PREFIX = b"\x00"   # domain separation (cf. RFC 6962)
 NODE_PREFIX = b"\x01"
+CHAIN_PREFIX = b"\x02"
+CHAIN_GENESIS = "0" * 64
 
 
 class PolicyViolationError(Exception):
@@ -115,6 +119,11 @@ def merkle_root(leaves: List[bytes]) -> str:
     return level[0].hex()
 
 
+def chain_link(prev_hex: str, leaf: bytes) -> str:
+    """One link of the insertion-order hash chain: c_i = H(0x02 || c_{i-1} || l_i)."""
+    return hashlib.sha256(CHAIN_PREFIX + bytes.fromhex(prev_hex) + leaf).hexdigest()
+
+
 def merkle_proof(leaves: List[bytes], index: int) -> List[Tuple[str, str]]:
     """Audit path for leaves[index]: list of (side, sibling_hex)."""
     proof: List[Tuple[str, str]] = []
@@ -151,6 +160,7 @@ class DeterministicContextRuntime:
             raise ValueError("max_context_chars must be positive")
         self.max_context_chars = max_context_chars           # B_max, in characters
         self.dag: Dict[str, ProvenanceNode] = {}
+        self.chain: List[str] = []                         # chain hash per insertion
         self.idempotency_cache: Dict[str, Any] = {}
         self.policies: List[Callable[[str, Dict[str, Any]], bool]] = []
         self.conn = sqlite3.connect(db_path)
@@ -161,20 +171,46 @@ class DeterministicContextRuntime:
             self.conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS provenance_dag (
-                    step_id       TEXT PRIMARY KEY,
-                    parent_ids    TEXT NOT NULL,
-                    envelope_hash TEXT NOT NULL,
-                    tool_name     TEXT NOT NULL,
-                    input_hash    TEXT NOT NULL,
-                    output_hash   TEXT NOT NULL,
-                    policy_passed INTEGER NOT NULL,
-                    latency_ms    REAL NOT NULL
+                    seq             INTEGER NOT NULL UNIQUE,
+                    step_id         TEXT PRIMARY KEY,
+                    parent_ids      TEXT NOT NULL,
+                    envelope_hash   TEXT NOT NULL,
+                    tool_name       TEXT NOT NULL,
+                    input_hash      TEXT NOT NULL,
+                    output_hash     TEXT NOT NULL,
+                    policy_passed   INTEGER NOT NULL,
+                    latency_ms      REAL NOT NULL,
+                    prev_chain_hash TEXT NOT NULL,
+                    chain_hash      TEXT NOT NULL
                 )
                 """
             )
+            # Append-only enforcement inside the database. This stops accidental
+            # or casual edits; an attacker with raw file access can drop these
+            # triggers, which the hash chain and signed attestations then expose.
+            for op in ("UPDATE", "DELETE"):
+                self.conn.execute(
+                    f"""
+                    CREATE TRIGGER IF NOT EXISTS provenance_dag_no_{op.lower()}
+                    BEFORE {op} ON provenance_dag
+                    BEGIN SELECT RAISE(ABORT, 'provenance ledger is append-only'); END
+                    """
+                )
 
     def close(self) -> None:
         self.conn.close()
+
+    def __enter__(self) -> "DeterministicContextRuntime":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.conn.close()
+        except Exception:
+            pass
 
     # --- Layer 4 -----------------------------------------------------------
     def register_policy(self, policy_fn: Callable[[str, Dict[str, Any]], bool]) -> None:
@@ -250,14 +286,19 @@ class DeterministicContextRuntime:
             policy_passed=True,
             latency_ms=round((time.perf_counter() - t0) * 1000, 4),
         )
+        prev = self.chain_head()
+        link = chain_link(prev, node.leaf_hash())
         with self.conn:
             self.conn.execute(
-                "INSERT INTO provenance_dag VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (node.step_id, json.dumps(list(node.parent_ids)), node.envelope_hash,
-                 node.tool_name, node.input_hash, node.output_hash,
-                 int(node.policy_passed), node.latency_ms),
+                "INSERT INTO provenance_dag (seq, step_id, parent_ids, envelope_hash, tool_name,"
+                " input_hash, output_hash, policy_passed, latency_ms, prev_chain_hash, chain_hash)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (len(self.chain), node.step_id, json.dumps(list(node.parent_ids)),
+                 node.envelope_hash, node.tool_name, node.input_hash, node.output_hash,
+                 int(node.policy_passed), node.latency_ms, prev, link),
             )
         self.dag[step_id] = node
+        self.chain.append(link)
         return result
 
     # --- Layer 5 -----------------------------------------------------------
@@ -273,24 +314,48 @@ class DeterministicContextRuntime:
         index = [n.step_id for n in ordered].index(step_id)
         return merkle_proof([n.leaf_hash() for n in ordered], index)
 
+    def chain_head(self) -> str:
+        """Hash of the latest chain link (genesis value for an empty ledger)."""
+        return self.chain[-1] if self.chain else CHAIN_GENESIS
+
     def verify_replay(self, step_id: str, candidate_output: Any) -> bool:
         node = self.dag.get(step_id)
         return bool(node) and node.output_hash == hash_obj(candidate_output)
 
-    def load_ledger(self) -> Dict[str, ProvenanceNode]:
-        rows = self.conn.execute(
-            "SELECT step_id, parent_ids, envelope_hash, tool_name, input_hash,"
-            " output_hash, policy_passed, latency_ms FROM provenance_dag"
+    def _ledger_rows(self) -> List[tuple]:
+        return self.conn.execute(
+            "SELECT step_id, parent_ids, envelope_hash, tool_name, input_hash, output_hash,"
+            " policy_passed, latency_ms, prev_chain_hash, chain_hash"
+            " FROM provenance_dag ORDER BY seq"
         ).fetchall()
-        return {
-            r[0]: ProvenanceNode(r[0], tuple(json.loads(r[1])), r[2], r[3], r[4],
-                                 r[5], bool(r[6]), r[7])
-            for r in rows
-        }
+
+    @staticmethod
+    def _row_node(r: tuple) -> ProvenanceNode:
+        return ProvenanceNode(r[0], tuple(json.loads(r[1])), r[2], r[3], r[4],
+                              r[5], bool(r[6]), r[7])
+
+    def load_ledger(self) -> Dict[str, ProvenanceNode]:
+        return {r[0]: self._row_node(r) for r in self._ledger_rows()}
+
+    def ledger_merkle_root(self) -> str:
+        """Merkle root recomputed from the persisted SQLite rows (not from memory)."""
+        return merkle_root([n.leaf_hash() for n in self._sorted_nodes(self.load_ledger())])
+
+    def verify_chain(self) -> Optional[str]:
+        """Recompute the hash chain from the persisted rows in insertion order.
+
+        Returns the recomputed chain head if every stored link and back-pointer
+        is consistent, otherwise None.
+        """
+        prev = CHAIN_GENESIS
+        for r in self._ledger_rows():
+            expected = chain_link(prev, self._row_node(r).leaf_hash())
+            if r[8] != prev or r[9] != expected:
+                return None
+            prev = expected
+        return prev
 
     def audit_ledger(self, reference_root: str) -> bool:
-        """Recompute the root from the persisted SQLite rows (not from memory)
-        and compare it with a reference root held outside the ledger."""
-        ledger = self.load_ledger()
-        root = merkle_root([n.leaf_hash() for n in self._sorted_nodes(ledger)])
-        return root == reference_root
+        """Recompute the root from the persisted SQLite rows and compare it with a
+        reference root held outside the ledger; the hash chain must also verify."""
+        return self.verify_chain() is not None and self.ledger_merkle_root() == reference_root

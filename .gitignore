@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Local runs and results (not part of the repository)
+results/
+results_all.zip
+run_win/
+run_win_old_*/
+run1/
+sep_results/
+agent_results/
+colab_results*/
+colab_results*.zip
+part_*_results/
+colab_part_*_results*.zip
+scratch/
+*.sqlite
+
+# Secrets
+.env
+*.key
+*.pem

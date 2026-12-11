@@ -1,0 +1,25 @@
+# Exact package versions for cross-machine replay (benchmark_tolerance.py).
+# These are the versions of the Windows reference machine (Python 3.12.10).
+# Install the same file on every machine that records or replays, so that a
+# difference in the replay table reflects the hardware and operating system and
+# not a library upgrade. The replay lists any version that still differs.
+#
+#   py -3.12 -m pip install -r requirements-lock.txt        (Windows)
+#   pip install -r requirements-lock.txt                     (Linux or Colab; then restart the runtime)
+#
+# PyTorch is not pinned here: install the build that matches the GPU, and note
+# its version alongside the results.
+numpy==2.5.5
+scipy==1.18.1
+scikit-learn==1.9.1
+pandas==3.1.1
+anndata==0.13.4
+scanpy==1.12.6
+umap-learn==0.6.0
+pynndescent==0.7.0
+numba==0.68.1
+llvmlite==0.50.0
+igraph==1.0.0
+leidenalg==0.12.0
+threadpoolctl==3.8.0
+cryptography

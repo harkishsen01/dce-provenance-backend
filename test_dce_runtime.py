@@ -232,6 +232,55 @@ class TestSignedAttestation(unittest.TestCase):
         self.assertFalse(verify_attestation(self.rt, att, verifier))
 
 
+class TestDigests(unittest.TestCase):
+    def test_bytes_and_array_module(self):
+        from array import array
+        from dce_digest import digest_bytes
+        a = array("I", [1, 2, 3])
+        self.assertEqual(digest_bytes(a), digest_bytes(a.tobytes()))
+        self.assertNotEqual(digest_bytes(a), digest_bytes(array("I", [1, 2, 4])))
+
+    def test_file_streaming_matches_across_chunk_sizes(self):
+        import os, tempfile
+        from dce_digest import digest_file
+        fd, path = tempfile.mkstemp()
+        os.write(fd, os.urandom(100_000)); os.close(fd)
+        try:
+            self.assertEqual(digest_file(path, chunk=1024), digest_file(path, chunk=65536))
+        finally:
+            os.remove(path)
+
+    def test_combine_is_order_independent(self):
+        from dce_digest import combine
+        self.assertEqual(combine(a="1", b="2"), combine(b="2", a="1"))
+        self.assertNotEqual(combine(a="1", b="2"), combine(a="2", b="1"))
+
+    def test_numpy_layout_is_bound(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        from dce_digest import digest_array
+        x = np.arange(6, dtype=np.int32)
+        self.assertNotEqual(digest_array(x.reshape(2, 3)), digest_array(x.reshape(3, 2)))
+        self.assertNotEqual(digest_array(x), digest_array(x.astype(np.int64)))
+        self.assertEqual(digest_array(x.reshape(2, 3).T), digest_array(np.ascontiguousarray(x.reshape(2, 3).T)))
+
+    def test_sparse_matches_after_canonicalisation(self):
+        try:
+            import numpy as np
+            from scipy import sparse
+        except ImportError:
+            self.skipTest("scipy not installed")
+        from dce_digest import digest_sparse
+        dense = np.array([[0, 1.0, 0], [2.0, 0, 3.0]], dtype=np.float32)
+        a = sparse.csr_matrix(dense)
+        b = sparse.coo_matrix(dense)
+        self.assertEqual(digest_sparse(a), digest_sparse(b))
+        dense[1, 2] = 3.5
+        self.assertNotEqual(digest_sparse(a), digest_sparse(sparse.csr_matrix(dense)))
+
+
 class TestReferenceBenchmark(unittest.TestCase):
     REFERENCE_ROOT = "154b10e9d14e450e55b2cee900d9ac876df9be6fa1735a211fbf8ca97c60c725"
 

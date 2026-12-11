@@ -1,12 +1,28 @@
-# Extra packages for the realistic pipeline benchmark (benchmark_realistic.py, Table 4.3).
+# Extra packages for the pipeline benchmarks:
+#   benchmark_realistic.py   overhead on a real Scanpy pipeline (paper, Q2)
+#   benchmark_tolerance.py   cross-back-end replay (paper, Q4)
+#   benchmark_scale.py       content binding of large files against Snakemake and Nextflow
+#   s3_fingerprint.py, s3_stability.py, gpu_diag.py   diagnostics for the replay
 # Not needed by the API server; Render uses requirements.txt only.
 #
 # Install:  py -3.12 -m pip install -r requirements-benchmark.txt
 #
-# Pinned to the versions used for Table 4.3 so the results can be reproduced.
+# For record-and-replay across machines, install requirements-lock.txt instead,
+# which pins every library the pipeline uses.
 scanpy==1.12.6
 igraph==1.0.0
 leidenalg==0.12.0
+threadpoolctl
 
 # Optional: enables the Ed25519 signed-attestation test in test_dce_runtime.py.
 cryptography
+
+# Optional: torch-cpu, torch-cuda and torch-cuda-f64 back-ends and gpu_diag.py.
+# Install the PyTorch build that matches your GPU from https://pytorch.org.
+
+# Optional: Snakemake baseline for benchmark_scale.py (Nextflow is used if on PATH).
+# snakemake
+
+# Optional: agent_experiment.py with a real LLM (Anthropic API, or any OpenAI-compatible endpoint).
+# anthropic
+# openai

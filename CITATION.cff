@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "DCE provenance runtime: verifiable execution lineage for agentic scientific workflows"
+version: "1.4.0"
+license: MIT
+repository-code: "https://github.com/harkishsen01/dce-provenance-backend"
+authors:
+  - family-names: "Sen"
+    given-names: "Harkish"
+    affiliation: "Independent researcher, London, United Kingdom"
+keywords:
+  - provenance
+  - reproducibility
+  - Merkle tree
+  - tamper-evident logging
+  - agentic AI
+  - single-cell

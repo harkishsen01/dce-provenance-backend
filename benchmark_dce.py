@@ -1,21 +1,22 @@
-"""Benchmark harness for the DCE expose (Tables 4.1-4.3).
+"""Benchmark harness for the DCE paper: fault injection (Q1, Table 3), cohort scale (Q2, worst case) and recursive context (Q3).
 
 Standard library only (Python 3.10+). Run from the folder that holds
-dce_runtime.py and dce_benchmark.py:
+dce_runtime.py, dce_attest.py and dce_benchmark.py:
 
     python benchmark_dce.py
 
-Prints LaTeX table rows to paste into Chapter 4.
+Prints LaTeX table rows. The overhead on a real
+Scanpy pipeline (Q2, Table 4) comes from benchmark_realistic.py.
 
 Measurement notes
 -----------------
-* Table 4.1: the cohort is content-addressed (SHA-256 over its packed bytes),
+* Cohort scale (Q2): the cohort is content-addressed (SHA-256 over its packed bytes),
   and that hashing is counted as DCE overhead. The kernel is timed inside the
   tool call, so overhead = (digest + DCE step + Merkle root) - kernel, measured
   in the same run. Runtime construction (once per pipeline) is excluded.
-* Table 4.2: medians over repeated context assemblies; "turns kept" shows how
+* Recursive context (Q3): medians over repeated context assemblies; "turns kept" shows how
   many recent turns fit in the B_max budget.
-* Table 4.3: every fault scenario is an assertion; the script stops if any
+* Fault injection (Q1): every fault scenario is an assertion; the script stops if any
   expected behaviour does not occur. Faults 5-7 escalate from a casual edit
   to a full, self-consistent rewrite of the ledger.
 """
@@ -61,14 +62,14 @@ def env(slices: tuple[str, ...], schemas: dict) -> ContextEnvelope:
 
 
 # ---------------------------------------------------------------------------
-# Table 4.1
+# Cohort scale (Q2, worst case)
 # ---------------------------------------------------------------------------
 def run_cohort_scale_benchmark(runs: int = COHORT_RUNS) -> None:
     scales = [("10^3", 1_000), ("10^4", 10_000), ("10^5", 100_000), ("10^6", 1_000_000)]
     rng = random.Random(42)
     base_env = env(("dataset=synthetic_cohort", "ref_genome=GRCh38"), {"scrna_qc": {"min_genes": "int"}})
 
-    print("\n=== TABLE 4.1: COHORT SCALE (mean of %d runs; overhead mean +/- sd) ===" % runs)
+    print("\n=== Q2 WORST CASE: COHORT SCALE (mean of %d runs; overhead mean +/- sd) ===" % runs)
     for exp_label, n_cells in scales:
         cohort = [rng.randint(50, 2500) for _ in range(n_cells)]
         kernels, overheads, totals = [], [], []
@@ -112,7 +113,7 @@ def run_cohort_scale_benchmark(runs: int = COHORT_RUNS) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Table 4.2
+# Recursive context (Q3)
 # ---------------------------------------------------------------------------
 def _median_ms(fn, repeats: int) -> float:
     samples = []
@@ -127,7 +128,7 @@ def run_recursive_context_benchmark(repeats: int = CONTEXT_REPEATS) -> None:
     slice_payload = "step_telemetry_context_slice_" * 145   # about 4.2 KB per turn
     rt = DeterministicContextRuntime(max_context_chars=B_MAX_CHARS, db_path=":memory:")
 
-    print("\n=== TABLE 4.2: RECURSIVE CONTEXT (B_max = %d chars; median of %d) ===" % (B_MAX_CHARS, repeats))
+    print("\n=== Q3: RECURSIVE CONTEXT (B_max = %d chars; median of %d) ===" % (B_MAX_CHARS, repeats))
     for turns in (10, 25, 50, 100):
         history = [f"turn_{i}:{slice_payload}" for i in range(turns)]
 
@@ -154,10 +155,10 @@ def run_recursive_context_benchmark(repeats: int = CONTEXT_REPEATS) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Table 4.3
+# Fault injection (Q1)
 # ---------------------------------------------------------------------------
 def run_fault_injection_suite() -> None:
-    print("\n=== TABLE 4.3: FAULT-INJECTION VERIFICATION LOG ===")
+    print("\n=== Q1: FAULT-INJECTION VERIFICATION LOG ===")
     schemas = {"scrna_qc": {"min_genes": "int"}, "protac_score": {"linker_len": "int"}}
     base_env = env(("ref_genome=GRCh38",), schemas)
 

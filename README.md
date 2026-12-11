@@ -74,6 +74,7 @@ every platform (see "Cross-platform clustering" below).
 | `pbmc3k_raw.h5ad` | 10x Genomics PBMC 3k, raw counts, as distributed by Scanpy |
 | `requirements-lock.txt` | Exact library versions for record-and-replay across machines |
 | `requirements-benchmark.txt` | Packages for the pipeline benchmarks and diagnostics |
+| `backend.py`, `requirements.txt` | FastAPI service behind the live demo (deployed on Render) |
 
 ## Reproduce the reference root
 
